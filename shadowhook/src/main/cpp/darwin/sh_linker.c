@@ -4,6 +4,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,7 +12,9 @@
 #include "sh_xdl.h"
 #include "shadowhook.h"
 
-#define SH_LINKER_BOUNDS_MAX 0x10000
+#define SH_LINKER_BOUNDS_MAX  0x10000
+#define SH_LINKER_MARK_STRIDE 256
+#define SH_LINKER_MARKED_MAX  4
 
 typedef struct {
   void *dl;
@@ -23,9 +26,28 @@ typedef struct {
   const struct segment_command_64 *linkedit;
   const struct linkedit_data_command *func_starts;
   const struct symtab_command *symtab;
+  const uint8_t *uuid;
   uintptr_t text_start;
   uintptr_t text_end;
 } sh_linker_image_t;
+
+// Where a walk of LC_FUNCTION_STARTS stands after some of its entries.
+typedef struct {
+  uintptr_t func;
+  uint32_t offset;
+} sh_linker_mark_t;
+
+// The marks of the images looked up last. A hook reads its target's image and its proxy's in turn.
+typedef struct {
+  const struct mach_header_64 *header;
+  uint8_t uuid[16];
+  sh_linker_mark_t *marks;
+  size_t count;
+} sh_linker_marks_t;
+
+static sh_linker_marks_t sh_linker_marked[SH_LINKER_MARKED_MAX];
+static size_t sh_linker_marked_next;
+static pthread_mutex_t sh_linker_marked_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void sh_linker_parse(const struct mach_header_64 *header, sh_linker_image_t *image) {
   memset(image, 0, sizeof(*image));
@@ -49,6 +71,8 @@ static void sh_linker_parse(const struct mach_header_64 *header, sh_linker_image
       image->func_starts = (const struct linkedit_data_command *)(const void *)cmd;
     } else if (LC_SYMTAB == cmd->cmd) {
       image->symtab = (const struct symtab_command *)(const void *)cmd;
+    } else if (LC_UUID == cmd->cmd) {
+      image->uuid = ((const struct uuid_command *)(const void *)cmd)->uuid;
     }
   }
   image->text_start += image->slide;
@@ -60,7 +84,57 @@ static const void *sh_linker_linkedit(const sh_linker_image_t *image, uint32_t o
   return (const void *)(image->linkedit->vmaddr + image->slide + offset - image->linkedit->fileoff);
 }
 
-// LC_FUNCTION_STARTS survives stripping, unlike the symbol table.
+static uint64_t sh_linker_uleb(const uint8_t **p, const uint8_t *end) {
+  uint64_t value = 0;
+  for (unsigned shift = 0; *p < end; shift += 7) {
+    uint8_t byte = *(*p)++;
+    if (shift < 64) value |= (uint64_t)(byte & 0x7f) << shift;
+    if (0 == (byte & 0x80)) break;
+  }
+  return value;
+}
+
+// Marks every SH_LINKER_MARK_STRIDE-th function of the table at `table`. Call with the lock held.
+static const sh_linker_marks_t *sh_linker_mark(const struct mach_header_64 *header,
+                                               const sh_linker_image_t *image, const uint8_t *table,
+                                               const uint8_t *end) {
+  static const uint8_t no_uuid[16];
+  const uint8_t *uuid = NULL != image->uuid ? image->uuid : no_uuid;
+  for (size_t i = 0; i < SH_LINKER_MARKED_MAX; i++) {
+    const sh_linker_marks_t *marked = &sh_linker_marked[i];
+    if (marked->header == header && 0 == memcmp(marked->uuid, uuid, 16)) return marked;
+  }
+
+  // An entry takes a byte or more, so this many marks always fit.
+  sh_linker_mark_t *marks = malloc(((size_t)(end - table) / SH_LINKER_MARK_STRIDE + 1) * sizeof(*marks));
+  if (NULL == marks) return NULL;
+  size_t count = 0;
+  size_t entries = 0;
+  uintptr_t func = (uintptr_t)header;
+  const uint8_t *p = table;
+  while (p < end) {
+    if (0 == entries++ % SH_LINKER_MARK_STRIDE) {
+      marks[count].func = func;
+      marks[count].offset = (uint32_t)(p - table);
+      count++;
+    }
+    uint64_t delta = sh_linker_uleb(&p, end);
+    if (0 == delta) break;
+    func += delta;
+  }
+
+  sh_linker_marks_t *marked = &sh_linker_marked[sh_linker_marked_next++ % SH_LINKER_MARKED_MAX];
+  free(marked->marks);
+  marked->header = header;
+  memcpy(marked->uuid, uuid, 16);
+  marked->marks = marks;
+  marked->count = count;
+  return marked;
+}
+
+// LC_FUNCTION_STARTS survives stripping, unlike the symbol table. A table can hold millions of
+// functions (2 MB for Discord's 1.7 million), so a lookup resumes from the mark before `addr`
+// instead of adding up every entry before it.
 static bool sh_linker_func_bounds(const struct mach_header_64 *header, uintptr_t addr, uintptr_t *start,
                                   size_t *len) {
   sh_linker_image_t image;
@@ -68,17 +142,34 @@ static bool sh_linker_func_bounds(const struct mach_header_64 *header, uintptr_t
   if (NULL == image.linkedit || NULL == image.func_starts) return false;
   if (addr < image.text_start || image.text_end <= addr) return false;
 
-  const uint8_t *p = sh_linker_linkedit(&image, image.func_starts->dataoff);
-  const uint8_t *end = p + image.func_starts->datasize;
+  const uint8_t *table = sh_linker_linkedit(&image, image.func_starts->dataoff);
+  const uint8_t *end = table + image.func_starts->datasize;
+  const uint8_t *p = table;
   uintptr_t func = (uintptr_t)header;
   uintptr_t found = 0;
-  while (p < end) {
-    uint64_t delta = 0;
-    for (unsigned shift = 0; p < end; shift += 7) {
-      uint8_t byte = *p++;
-      delta |= (uint64_t)(byte & 0x7f) << shift;
-      if (0 == (byte & 0x80)) break;
+
+  pthread_mutex_lock(&sh_linker_marked_lock);
+  const sh_linker_marks_t *marked = sh_linker_mark(header, &image, table, end);
+  if (NULL != marked) {
+    // The last mark at or below addr. The first one sits at the header, below every function.
+    size_t lo = 0;
+    size_t hi = marked->count;
+    while (hi - lo > 1) {
+      size_t mid = lo + (hi - lo) / 2;
+      if (marked->marks[mid].func <= addr)
+        lo = mid;
+      else
+        hi = mid;
     }
+    if (0 != lo) {
+      func = found = marked->marks[lo].func;
+      p = table + marked->marks[lo].offset;
+    }
+  }
+  pthread_mutex_unlock(&sh_linker_marked_lock);
+
+  while (p < end) {
+    uint64_t delta = sh_linker_uleb(&p, end);
     if (0 == delta) break;
     func += delta;
     if (func > addr) {
