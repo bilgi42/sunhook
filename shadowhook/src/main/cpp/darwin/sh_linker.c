@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "sh_safe.h"
 #include "sh_util.h"
 #include "sh_xdl.h"
 #include "shadowhook.h"
@@ -43,10 +44,11 @@ typedef struct {
   uint8_t uuid[16];
   sh_linker_mark_t *marks;
   size_t count;
+  uint64_t used;
 } sh_linker_marks_t;
 
 static sh_linker_marks_t sh_linker_marked[SH_LINKER_MARKED_MAX];
-static size_t sh_linker_marked_next;
+static uint64_t sh_linker_marked_clock;
 static pthread_mutex_t sh_linker_marked_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void sh_linker_parse(const struct mach_header_64 *header, sh_linker_image_t *image) {
@@ -98,11 +100,15 @@ static uint64_t sh_linker_uleb(const uint8_t **p, const uint8_t *end) {
 static const sh_linker_marks_t *sh_linker_mark(const struct mach_header_64 *header,
                                                const sh_linker_image_t *image, const uint8_t *table,
                                                const uint8_t *end) {
-  static const uint8_t no_uuid[16];
-  const uint8_t *uuid = NULL != image->uuid ? image->uuid : no_uuid;
+  if (NULL == image->uuid) return NULL;
+  sh_linker_marks_t *oldest = &sh_linker_marked[0];
   for (size_t i = 0; i < SH_LINKER_MARKED_MAX; i++) {
-    const sh_linker_marks_t *marked = &sh_linker_marked[i];
-    if (marked->header == header && 0 == memcmp(marked->uuid, uuid, 16)) return marked;
+    sh_linker_marks_t *marked = &sh_linker_marked[i];
+    if (marked->header == header && 0 == memcmp(marked->uuid, image->uuid, 16)) {
+      marked->used = ++sh_linker_marked_clock;
+      return marked;
+    }
+    if (marked->used < oldest->used) oldest = marked;
   }
 
   // An entry takes a byte or more, so this many marks always fit.
@@ -123,13 +129,13 @@ static const sh_linker_marks_t *sh_linker_mark(const struct mach_header_64 *head
     func += delta;
   }
 
-  sh_linker_marks_t *marked = &sh_linker_marked[sh_linker_marked_next++ % SH_LINKER_MARKED_MAX];
-  free(marked->marks);
-  marked->header = header;
-  memcpy(marked->uuid, uuid, 16);
-  marked->marks = marks;
-  marked->count = count;
-  return marked;
+  free(oldest->marks);
+  oldest->header = header;
+  memcpy(oldest->uuid, image->uuid, 16);
+  oldest->marks = marks;
+  oldest->count = count;
+  oldest->used = ++sh_linker_marked_clock;
+  return oldest;
 }
 
 // LC_FUNCTION_STARTS survives stripping, unlike the symbol table. A table can hold millions of
@@ -148,7 +154,7 @@ static bool sh_linker_func_bounds(const struct mach_header_64 *header, uintptr_t
   uintptr_t func = (uintptr_t)header;
   uintptr_t found = 0;
 
-  pthread_mutex_lock(&sh_linker_marked_lock);
+  sh_safe_pthread_mutex_lock(&sh_linker_marked_lock);
   const sh_linker_marks_t *marked = sh_linker_mark(header, &image, table, end);
   if (NULL != marked) {
     // The last mark at or below addr. The first one sits at the header, below every function.
@@ -166,7 +172,7 @@ static bool sh_linker_func_bounds(const struct mach_header_64 *header, uintptr_t
       p = table + marked->marks[lo].offset;
     }
   }
-  pthread_mutex_unlock(&sh_linker_marked_lock);
+  sh_safe_pthread_mutex_unlock(&sh_linker_marked_lock);
 
   while (p < end) {
     uint64_t delta = sh_linker_uleb(&p, end);
